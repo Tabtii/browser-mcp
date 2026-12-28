@@ -1,381 +1,117 @@
 #!/usr/bin/env python3
-# ═══════════════════════════════════════════════════════════
-# BrowserMCP Relay — Zero-dependency MCP bridge
-# Run: python3 relay.py
-# Connects AI agents (Claude, Cursor, etc.) via stdio to
-# the BrowserMCP Chrome extension via WebSocket.
-#
-# No npm. No node. No pip. Just python3 (pre-installed on
-# macOS/Linux, tiny download on Windows).
-# ═══════════════════════════════════════════════════════════
+"""BrowserMCP 0.5 loopback-only authenticated HTTP/WebSocket relay."""
+import json,logging,os,queue,secrets,signal,sys,threading,time
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from pathlib import Path
+from websockets.sync.server import serve
+from browsermcp.security import Auth,PairingAuth,SecurityError,read_json_body,redact,validate_host
 
-import json
-import sys
-import threading
-import time
-import socket
-import struct
-import hashlib
-import base64
-import os
-import queue
-from http.server import HTTPServer, BaseHTTPRequestHandler
-
-MCP_PORT = 9275
-WS_PORT = 9274  # WebSocket port for extension connection
-VERSION = "0.4.0"
-
-# ─── WebSocket Server (hand-rolled, zero deps) ───
-
-class WebSocketFrame:
-    @staticmethod
-    def encode(data: str) -> bytes:
-        """Encode a server-to-browser WebSocket text frame.
-
-        Per RFC 6455, client-to-server frames MUST be masked, but
-        server-to-client frames MUST NOT be masked. Browser clients close the
-        connection with a protocol error if the server masks outbound frames.
-        """
-        payload = data.encode("utf-8")
-        payload_len = len(payload)
-        if payload_len < 126:
-            header = bytes([0x81, payload_len])
-        elif payload_len < 65536:
-            header = bytes([0x81, 126]) + struct.pack(">H", payload_len)
-        else:
-            header = bytes([0x81, 127]) + struct.pack(">Q", payload_len)
-        return header + payload
-
-    @staticmethod
-    def decode(data: bytes) -> str:
-        if len(data) < 6:
-            return ""
-        payload_len = data[1] & 0x7F
-        offset = 2
-        if payload_len == 126:
-            payload_len = struct.unpack(">H", data[2:4])[0]
-            offset = 4
-        elif payload_len == 127:
-            payload_len = struct.unpack(">Q", data[2:10])[0]
-            offset = 10
-        if len(data) < offset + 4 + payload_len:
-            return ""
-        mask = data[offset:offset + 4]
-        offset += 4
-        payload = bytearray(data[offset:offset + payload_len])
-        for i in range(len(payload)):
-            payload[i] ^= mask[i % 4]
-        return payload.decode("utf-8")
-
-
-class ExtensionClient:
-    def __init__(self, conn, addr):
-        self.conn = conn
-        self.addr = addr
-        self.alive = True
-
-    def send(self, data: str) -> bool:
-        try:
-            self.conn.sendall(WebSocketFrame.encode(data))
-            return True
-        except Exception:
-            self.alive = False
-            return False
-
-    def recv(self) -> str:
-        try:
-            data = self.conn.recv(65536)
-            if not data:
-                self.alive = False
-                return ""
-            return WebSocketFrame.decode(data)
-        except Exception:
-            self.alive = False
-            return ""
-
-    def close(self):
-        try:
-            self.conn.close()
-        except:
-            pass
-        self.alive = False
-
-
-extension_client = None
-extension_lock = threading.Lock()
-pending_responses = {}
-pending_lock = threading.Lock()
-
-
-def handle_extension_connection(conn, addr):
-    global extension_client
-    print(f"[BrowserMCP] Extension connected from {addr}", file=sys.stderr)
-
-    # Send MCP initialize to verify connection
-    init_msg = json.dumps({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"clientInfo": {"name": "browser-mcp-relay", "version": VERSION}}
-    })
-
-    # Read the WebSocket handshake first
-    try:
-        handshake_data = conn.recv(4096).decode("utf-8")
-        if "Sec-WebSocket-Key" in handshake_data:
-            key = handshake_data.split("Sec-WebSocket-Key: ")[1].split("\r\n")[0].strip()
-            accept = base64.b64encode(
-                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
-            ).decode()
-            response = (
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-            )
-            conn.sendall(response.encode())
-    except Exception as e:
-        print(f"[BrowserMCP] Handshake error: {e}", file=sys.stderr)
-        conn.close()
-        return
-
-    client = ExtensionClient(conn, addr)
-    with extension_lock:
-        extension_client = client
-
-    # Listen for responses from extension. If an HTTP /mcp request is waiting
-    # for this JSON-RPC id, deliver it there; otherwise forward to stdout for
-    # classic stdio MCP clients.
-    while client.alive:
-        msg = client.recv()
-        if msg:
-            try:
-                parsed = json.loads(msg)
-                msg_id = parsed.get("id")
-                if msg_id is not None:
-                    with pending_lock:
-                        pending = pending_responses.get(msg_id)
-                    if pending:
-                        pending.put(parsed)
-                        continue
-                sys.stdout.write(json.dumps(parsed) + "\n")
-                sys.stdout.flush()
-            except Exception:
-                pass
-
-    print("[BrowserMCP] Extension disconnected", file=sys.stderr)
-    with extension_lock:
-        if extension_client is client:
-            extension_client = None
-
-
-def start_ws_server():
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", WS_PORT))
-    server.listen(1)
-    print(f"[BrowserMCP] WebSocket server listening on port {WS_PORT}", file=sys.stderr)
-    print(f"[BrowserMCP] Waiting for Chrome extension to connect...", file=sys.stderr)
-
-    while True:
-        conn, addr = server.accept()
-        threading.Thread(target=handle_extension_connection, args=(conn, addr), daemon=True).start()
-
-
-# ─── stdio MCP handler ───
-
-def call_extension_sync(msg: dict, timeout: float = 30.0) -> dict:
-    """Forward an MCP request to the extension and wait for its JSON-RPC response."""
-    msg_id = msg.get("id")
-    if msg_id is None:
-        msg_id = int(time.time() * 1000)
-        msg["id"] = msg_id
-
-    with extension_lock:
-        client = extension_client if extension_client and extension_client.alive else None
-    if not client:
-        return {
-            "jsonrpc": "2.0", "id": msg_id,
-            "error": {"code": -32000, "message": "Browser extension not connected. Open BrowserMCP and click Start."}
-        }
-
-    response_queue = queue.Queue(maxsize=1)
-    with pending_lock:
-        pending_responses[msg_id] = response_queue
-    try:
-        if not client.send(json.dumps(msg)):
-            return {
-                "jsonrpc": "2.0", "id": msg_id,
-                "error": {"code": -32001, "message": "Failed to send request to BrowserMCP extension."}
-            }
-        try:
-            return response_queue.get(timeout=timeout)
-        except queue.Empty:
-            return {
-                "jsonrpc": "2.0", "id": msg_id,
-                "error": {"code": -32002, "message": f"Timeout waiting for BrowserMCP response after {timeout}s."}
-            }
-    finally:
-        with pending_lock:
-            pending_responses.pop(msg_id, None)
-
-
+VERSION='0.5.1'; HTTP_HOST=WS_HOST='127.0.0.1'; MCP_PORT=int(os.getenv('BROWSERMCP_HTTP_PORT','9275')); WS_PORT=int(os.getenv('BROWSERMCP_WS_PORT','9274')); MAX_BODY=1_048_576; MAX_WS=1_048_576
+TOKEN_FILE=Path(os.getenv('BROWSERMCP_TOKEN_FILE',Path.home()/'.browsermcp/session-token'))
+PAIRING_FILE=Path(os.getenv('BROWSERMCP_PAIRING_FILE',Path.home()/'.browsermcp/pairing-secret'))
+def load_secret(env_name,path):
+ value=os.getenv(env_name)
+ if value:return value
+ path.parent.mkdir(mode=0o700,parents=True,exist_ok=True);path.parent.chmod(0o700)
+ if path.exists():path.chmod(0o600);return path.read_text().strip()
+ value=secrets.token_urlsafe(32);path.write_text(value);path.chmod(0o600);return value
+AUTH=Auth(load_secret('BROWSERMCP_SESSION_TOKEN',TOKEN_FILE));PAIRING=PairingAuth(load_secret('BROWSERMCP_PAIRING_SECRET',PAIRING_FILE)); log=logging.getLogger('browsermcp'); logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
+state: dict[str, object]={'client':None,'connected_at':None}; lock=threading.RLock(); pending={}; metrics={'requests':0,'errors':0,'ws_connections':0,'ws_disconnects':0,'started_at':time.time()}
+def rpc_error(msg_id,code,message,kind='relay_error',retryable=False):return {'jsonrpc':'2.0','id':msg_id,'error':{'code':code,'message':message,'data':{'kind':kind,'retryable':retryable}}}
+def call_extension_sync(msg,timeout=30):
+ if not isinstance(msg,dict):return rpc_error(None,-32600,'Invalid Request','invalid_request')
+ # Different HTTP and stdio clients can use the same JSON-RPC id.
+ wire_id=secrets.token_hex(8)
+ msg_id=msg.get('id',wire_id)
+ if msg_id is not None and type(msg_id) not in (int,float,str):return rpc_error(None,-32600,'Invalid id','invalid_request')
+ q=queue.Queue(1)
+ with lock:
+  client=state['client']
+  if client is None:return rpc_error(msg_id,-32000,'Browser extension not connected','extension_disconnected',True)
+  pending[wire_id]=q
+ try:
+  client.send(json.dumps(dict(msg,id=wire_id),separators=(',',':')))
+  response=q.get(timeout=timeout)
+  if response is None:return rpc_error(msg_id,-32000,'Extension disconnected; outcome unknown','extension_disconnected')
+  response['id']=msg_id
+  return response
+ except queue.Empty:return rpc_error(msg_id,-32002,'Extension response timeout; outcome unknown','timeout')
+ except Exception:return rpc_error(msg_id,-32001,'Extension transport failed; outcome unknown','transport_error')
+ finally:
+  with lock:pending.pop(wire_id,None)
+def websocket_handler(ws):
+ origin=ws.request.headers.get('Origin','')
+ protocols=ws.request.headers.get('Sec-WebSocket-Protocol')
+ if not (origin.startswith('chrome-extension://') or origin in ('http://127.0.0.1','http://localhost')):ws.close(1008,'invalid origin');return
+ if not PAIRING.authorized(protocols):metrics['errors']+=1;ws.close(1008,'pairing required');return
+ with lock:
+  busy=state['client'] is not None
+  if not busy:
+   state['client']=ws;state['connected_at']=time.time();metrics['ws_connections']+=1
+ if busy:ws.close(1008,'extension already connected');return
+ log.info('extension connected origin=%s',origin.split('://')[0])
+ try:
+  for raw in ws:
+   if len(raw)>MAX_WS:ws.close(1009,'payload too large');break
+   try:msg=json.loads(raw)
+   except (ValueError,RecursionError):continue
+   if not isinstance(msg,dict):continue
+   if 'id' not in msg and 'method' in msg:
+    print(json.dumps(redact(msg)),flush=True)
+   elif isinstance(msg.get('id'),str) and ('result' in msg or 'error' in msg):
+    with lock:q=pending.pop(msg['id'],None)
+    if q is not None:q.put_nowait(msg)
+ finally:
+  with lock:
+   if state['client'] is ws:
+    state['client']=None;state['connected_at']=None
+    for q in pending.values():q.put_nowait(None)
+    pending.clear()
+   metrics['ws_disconnects']+=1
+  log.info('extension disconnected')
+def select_pairing_subprotocol(connection,offered):
+ for protocol in offered:
+  selected=PAIRING.selected_protocol(protocol)
+  if selected:return selected
+ return None
+class Handler(BaseHTTPRequestHandler):
+ server_version='BrowserMCP/'+VERSION
+ def _json(self,status,payload):
+  data=json.dumps(redact(payload),separators=(',',':')).encode();self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+ def _preflight(self,auth=False):
+  try:validate_host(self.headers.get('Host',''),MCP_PORT)
+  except SecurityError as e:self._json(421,{'error':{'code':'INVALID_HOST','message':str(e)}});return False
+  if auth and not AUTH.authorized(self.headers.get('Authorization')):self._json(401,{'error':{'code':'UNAUTHORIZED','message':'Valid Bearer session required'}});return False
+  return True
+ def do_GET(self):
+  metrics['requests']+=1
+  if not self._preflight(self.path!='/health'):return
+  with lock:connected=state['client'] is not None
+  if self.path=='/health':self._json(200,{'name':'browser-mcp','version':VERSION,'status':'ok','extensionConnected':connected,'uptimeSeconds':round(time.time()-metrics['started_at'],3),'metrics':metrics});return
+  if self.path=='/license':self._json(200,{'valid':None,'configured':True});return
+  self._json(404,{'error':{'code':'NOT_FOUND','message':'Not found'}})
+ def do_POST(self):
+  metrics['requests']+=1
+  if not self._preflight(True):return
+  if self.path!='/mcp':self._json(404,{'error':{'code':'NOT_FOUND','message':'Not found'}});return
+  try:msg=read_json_body(self.rfile,int(self.headers.get('Content-Length','-1')),MAX_BODY)
+  except (SecurityError,ValueError) as e:metrics['errors']+=1;self._json(413 if 'large' in str(e) else 400,rpc_error(None,-32700,str(e),'invalid_request'));return
+  if isinstance(msg,dict) and msg.get('method')=='notifications/initialized' and 'id' not in msg:
+   self.send_response(202);self.send_header('Content-Length','0');self.end_headers();return
+  self._json(200,call_extension_sync(msg))
+ def do_OPTIONS(self):self._json(405,{'error':{'code':'CORS_DISABLED','message':'Cross-origin access is disabled'}})
+ def log_message(self,format,*args):log.info('%s %s',self.client_address[0],redact(format%args))
+def start_http():ThreadingHTTPServer((HTTP_HOST,MCP_PORT),Handler).serve_forever()
 def handle_stdio():
-    """Read MCP requests from stdin and forward to the extension."""
-    print("[BrowserMCP] Relay ready. Connect your MCP client via stdio.", file=sys.stderr)
-    print(f"[BrowserMCP] WebSocket endpoint: ws://127.0.0.1:{WS_PORT}", file=sys.stderr)
-    print(f"[BrowserMCP] HTTP status endpoint: http://127.0.0.1:{MCP_PORT}", file=sys.stderr)
-
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-
-        try:
-            msg = json.loads(line)
-        except:
-            continue
-
-        # Forward to extension
-        with extension_lock:
-            if extension_client and extension_client.alive:
-                extension_client.send(line)
-            else:
-                # Return error to MCP client
-                error_response = {
-                    "jsonrpc": "2.0",
-                    "id": msg.get("id"),
-                    "error": {
-                        "code": -32000,
-                        "message": "Browser extension not connected. Install the BrowserMCP Chrome extension, open it, and click Start."
-                    }
-                }
-                sys.stdout.write(json.dumps(error_response) + "\n")
-                sys.stdout.flush()
-
-
-# ─── HTTP status endpoint (for health checks) ───
-
-class StatusHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        with extension_lock:
-            connected = extension_client and extension_client.alive
-
-        if self.path == "/license":
-            # Ask the extension for current license status.
-            license_resp = call_extension_sync({
-                "jsonrpc": "2.0", "id": "license-status", "method": "tools/call",
-                "params": {"name": "evaluate", "arguments": {"script": "JSON.stringify({valid: typeof proLicenseValid !== 'undefined' ? proLicenseValid : false, key: typeof proLicenseKey !== 'undefined' ? proLicenseKey : null, hasStorage: !!chrome.storage})"}}
-            }, timeout=5.0)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(json.dumps(license_resp, indent=2).encode())
-            return
-
-        status = {
-            "name": "browser-mcp",
-            "version": VERSION,
-            "extension_connected": bool(connected),
-            "ws_port": WS_PORT,
-            "mcp_port": MCP_PORT,
-            "tools": [
-                # Browser control
-                "navigate", "screenshot", "get_dom", "click", "type_text",
-                "extract_text", "scroll", "get_page_info",
-                # Page content
-                "get_links", "get_markdown",
-                # Tabs
-                "get_tabs", "switch_tab", "close_tab", "create_tab", "batch_execute",
-                # Forms
-                "fill_form", "detect_forms", "auto_fill_form", "drag_and_drop",
-                # Recording / playback
-                "start_recording", "stop_recording", "playback",
-                # Debugging
-                "evaluate", "wait", "press_key", "get_console_logs",
-                "get_network_requests", "handle_dialog",
-                # Smart interaction
-                "highlight", "wait_for_element", "get_interactive_elements",
-                "click_by_id", "type_by_id", "click_text", "hover"
-            ]
-        }
-
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        self.wfile.write(json.dumps(status, indent=2).encode())
-
-    def do_POST(self):
-        if self.path != "/mcp":
-            self.send_response(404)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"error": "Not found"}).encode())
-            return
-
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length).decode("utf-8")
-            msg = json.loads(body)
-        except Exception as e:
-            self.send_response(400)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(json.dumps({
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Invalid JSON body: {e}"}
-            }).encode())
-            return
-
-        timeout = 30.0 if msg.get("method") == "tools/call" else 30.0
-        response = call_extension_sync(msg, timeout=timeout)
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        self.wfile.write(json.dumps(response).encode())
-
-    def log_message(self, format, *args):
-        pass  # Suppress default logging
-
-
-def start_http_status():
-    server = HTTPServer(("0.0.0.0", MCP_PORT), StatusHandler)
-    server.serve_forever()
-
-
-# ─── Main ───
-
-if __name__ == "__main__":
-    print(f"""
-╔══════════════════════════════════════════╗
-║       BrowserMCP Relay v{VERSION}            ║
-║   Zero-dependency MCP bridge for Chrome   ║
-╚══════════════════════════════════════════╝
-
-  WebSocket: ws://127.0.0.1:{WS_PORT}  (for Chrome extension)
-  HTTP status: http://127.0.0.1:{MCP_PORT}  (health check)
-  stdio: MCP requests from AI agent
-
-  1. Install the BrowserMCP Chrome extension
-  2. Click the extension icon → Start
-  3. Configure your AI agent to use this relay
-
-  Press Ctrl+C to stop.
-""", file=sys.stderr)
-
-    threading.Thread(target=start_ws_server, daemon=True).start()
-    threading.Thread(target=start_http_status, daemon=True).start()
-
-    try:
-        handle_stdio()
-    except (KeyboardInterrupt, SystemExit):
-        print("\n[BrowserMCP] Shutting down.", file=sys.stderr)
-        sys.exit(0)
-
-    # If handle_stdio() returns (stdin EOF), keep server alive for HTTP/WebSocket clients
-    print("[BrowserMCP] stdio ended, keeping HTTP/WebSocket server alive...", file=sys.stderr)
-    import signal
-    signal.pause()
+ for line in sys.stdin:
+  try:msg=json.loads(line)
+  except json.JSONDecodeError:continue
+  if isinstance(msg,dict) and msg.get('method')=='notifications/initialized' and 'id' not in msg:continue
+  print(json.dumps(call_extension_sync(msg)),flush=True)
+def main():
+ threading.Thread(target=start_http,daemon=True).start();threading.Thread(target=handle_stdio,daemon=True).start()
+ log.info('v%s HTTP http://%s:%s WS ws://%s:%s token=%s',VERSION,HTTP_HOST,MCP_PORT,WS_HOST,WS_PORT,TOKEN_FILE)
+ with serve(websocket_handler,WS_HOST,WS_PORT,select_subprotocol=select_pairing_subprotocol,max_size=MAX_WS,compression=None,ping_interval=20,ping_timeout=20,close_timeout=5) as server:server.serve_forever()
+if __name__=='__main__':
+ try:main()
+ except KeyboardInterrupt:pass

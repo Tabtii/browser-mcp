@@ -8,33 +8,34 @@ let isRunning = false;
 chrome.runtime.sendMessage({ type: "GET_STATUS" }, (status) => {
   if (status) {
     isRunning = status.running;
+    showConnection(status.clients > 0);
     updateUI();
   }
 });
 
-// Listen for status updates
+function showConnection(connected) {
+  const label = document.getElementById("agentStatus");
+  label.textContent = connected ? "Verbunden ✓" : "Nicht verbunden";
+  label.style.color = connected ? "#52B788" : "#6B7B72";
+}
+
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg.type === "CLIENT_CONNECTED") {
-    document.getElementById("agentStatus").textContent = "Verbunden ✓";
-    document.getElementById("agentStatus").style.color = "#52B788";
-  }
-  if (msg.type === "CLIENT_DISCONNECTED") {
-    document.getElementById("agentStatus").textContent = "Nicht verbunden";
-    document.getElementById("agentStatus").style.color = "#6B7B72";
-  }
+  if (msg.type === "CLIENT_CONNECTED") showConnection(true);
+  if (msg.type === "CLIENT_DISCONNECTED") showConnection(false);
 });
 
-function toggleServer() {
-  if (isRunning) {
-    chrome.runtime.sendMessage({ type: "STOP_SERVER" }, () => {
-      isRunning = false;
-      updateUI();
-    });
-  } else {
-    chrome.runtime.sendMessage({ type: "START_SERVER" }, () => {
-      isRunning = true;
-      updateUI();
-    });
+async function toggleServer() {
+  const btn = document.getElementById("startBtn");
+  btn.disabled = true;
+  try {
+    const result = await chrome.runtime.sendMessage({ type: isRunning ? "STOP_SERVER" : "START_SERVER" });
+    if (!result?.ok) throw new Error(result?.error || "Keine Antwort");
+    isRunning = !isRunning;
+    updateUI();
+  } catch (e) {
+    document.getElementById("statusText").textContent = e.message;
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -58,8 +59,7 @@ function updateUI() {
     text.textContent = "Gestoppt";
     ws.textContent = "—";
     ws.style.color = "#6B7B72";
-    document.getElementById("agentStatus").textContent = "Nicht verbunden";
-    document.getElementById("agentStatus").style.color = "#6B7B72";
+    showConnection(false);
   }
 }
 
@@ -154,7 +154,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (deactivateBtn) {
     deactivateBtn.addEventListener("click", () => {
-      chrome.runtime.sendMessage({ type: "DEACTIVATE_LICENSE" }, () => {
+      deactivateBtn.disabled = true;
+      deactivateBtn.textContent = "Deaktivierung läuft…";
+      chrome.runtime.sendMessage({ type: "DEACTIVATE_LICENSE" }, (response) => {
+        deactivateBtn.disabled = false;
+        if (!response?.ok) {
+          showProError(response?.error || "Deaktivierung fehlgeschlagen. Bitte Internetverbindung prüfen.");
+          deactivateBtn.textContent = "Pro deaktivieren";
+          return;
+        }
         proBadge.textContent = "Free";
         proBadge.className = "pro-badge";
         proStatus.textContent = "Unlock 10 advanced tools: highlight, wait_for_element, get_interactive_elements, click_by_id, type_by_id, click_text, hover, drag_and_drop, handle_dialog, get_markdown";
@@ -162,7 +170,8 @@ document.addEventListener("DOMContentLoaded", () => {
         licenseInput.style.display = "block";
         licenseInput.value = "";
         activateBtn.style.display = "block";
-        activateBtn.textContent = "Activate Pro";
+        activateBtn.textContent = "Pro aktivieren";
+        deactivateBtn.textContent = "Pro deaktivieren";
         deactivateBtn.style.display = "none";
       });
     });

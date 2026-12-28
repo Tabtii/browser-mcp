@@ -1,38 +1,5 @@
-# Data Flow
+# BrowserMCP 0.5.1 data flow
 
-## Architecture
+The MCP client starts the stdio wrapper. The wrapper sends authenticated HTTP requests to 127.0.0.1:9275. The relay forwards calls over a paired WebSocket on 127.0.0.1:9274 to the offscreen document, which asks the service worker to execute the tool. Results go back to the client. Never expose the relay on a network or share its local credentials.
 
-```
-MCP Client (Claude/Cursor/Hermes)
-    ↕ JSON-RPC over stdio
-MCP Wrapper (browsermcp_server.py)
-    ↕ JSON-RPC over WebSocket (ws://127.0.0.1:9274)
-Python Relay (relay.py)
-    ↕ Chrome Extension API
-Chrome Extension (background.js)
-    ↕ Content Scripts
-Active Browser Tab
-```
-
-## Tool call lifecycle
-
-1. MCP client sends `tools/call` with tool name + params
-2. MCP wrapper forwards to relay via WebSocket
-3. Relay forwards to Chrome extension via WebSocket
-4. Extension executes tool (e.g., `click`, `type_text`, `screenshot`)
-5. Result returned: Extension → Relay → Wrapper → MCP Client
-
-## What stays local
-
-| Data | Where | Leaves machine? |
-|------|-------|----------------|
-| Tab content | Chrome → Relay → MCP Client | Only to your MCP client (localhost) |
-| Screenshots | Chrome → Relay → MCP Client | Only to your MCP client (localhost) |
-| License key | chrome.storage.local → LemonSqueezy API | Yes (HTTPS, key only) |
-| Recording data | In-memory, service worker | No |
-
-## Binding
-
-- Relay binds to `127.0.0.1:9274` by default (localhost only)
-- For LAN access, bind to `0.0.0.0:9274` (use `--host` flag)
-- WebSocket requires the extension to be loaded and connected
+The client may use external providers. Recording can include sensitive text. Optional license operations use LemonSqueezy over HTTPS, and Chrome Sync can restore the optional license key. See [privacy.html](https://tabtii.github.io/browser-mcp/privacy.html) for data access, storage and transmission.

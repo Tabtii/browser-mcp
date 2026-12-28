@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.1
+
+- Isolate concurrent request IDs and drop late replies. Disconnects now finish outstanding calls immediately; verify the action outcome before retrying.
+- Serialize extension start/stop across worker wakeups. Cancel stale reconnects, bind replies to their originating socket and return an error for oversized results.
+- Avoid redundant DOM traversal and loopback WebSocket compression. No additional permissions, tools or runtime dependencies.
+
+## 0.5.0
+
+- Hardened relay: loopback-only ThreadingHTTPServer, Host validation, no wildcard CORS, body/payload limits, authenticated sessions, safe `/license`, redacted logs, metrics, robust `websockets` transport, heartbeat/disconnect handling, and single-extension policy.
+- Added challenge/wall detection and fail-closed human-in-the-loop request/status/wait/resume flow without bypass or tokens.
+- Added centralized deterministic humanizer policies, a single pre-switch mutation guard, per-tab async locking, typing delays, stepped scrolling, domain rate limits, Retry-After/backoff/circuit-breaker handling, stop-on-CAPTCHA, semantic snapshots with stable refs/pagination/redaction, and exponential reconnect jitter.
+- Bound persisted human requests to tab, origin, and document identity; resume now fails closed after navigation/document replacement.
+- Added independent WebSocket pairing-secret authentication via `Sec-WebSocket-Protocol`, with constant-time missing/wrong/right validation and explicit local configuration.
+- Disabled `evaluate` by default; fixed duplicate `click_text`, duplicate click dispatch, batch tab locking, stable refs, full-page screenshot behavior, structured errors, and version alignment.
+- Added Python and Node test suites plus security/data-flow documentation.
+- Pro licenses now use atomic local state, keep LemonSqueezy device instance IDs local, optionally sync only the entitlement key through Chrome Sync, serialize license operations, persist interrupted-operation recovery markers across MV3 restarts, prevent active-key replacement, discard unused LemonSqueezy metadata, and fail safely for legacy v0.4 activations whose server-side instance ID is unavailable.
+
+
 All notable changes to BrowserMCP will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),

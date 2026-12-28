@@ -18,68 +18,28 @@
 <body>
 
 <h1>Privacy Policy — BrowserMCP</h1>
-<p class="updated">Last updated: July 4, 2026</p>
-
-<p>
-BrowserMCP ("the extension", "we") is a browser-automation tool that lets a local
-AI agent control your Chrome browser via the Model Context Protocol (MCP).
-This page explains what data the extension accesses, what it stores, and what it
-transmits.
-</p>
-
-<h2>Summary</h2>
+<p class="updated">Last updated: December 28, 2026</p>
+<p>BrowserMCP connects Chrome to a Model Context Protocol (MCP) client through a relay on your computer. Only connect a client you trust: it can operate your signed-in tabs. Its operator or AI provider may process tool results outside your computer under its own policies.</p>
+<h2>Browser data and purpose</h2>
 <ul>
-  <li><strong>No data leaves your machine.</strong> All processing is local.</li>
-  <li><strong>No analytics, no tracking, no third parties.</strong></li>
-  <li>The only network endpoint is the optional local relay server you start
-      yourself, bound to <code>127.0.0.1</code>.</li>
+<li><strong>Website content:</strong> tools can read text, links, DOM elements, images, screenshots and form fields and send the requested results to the connected client. These may include sensitive information visible on the page.</li>
+<li><strong>Web browsing history:</strong> tab management and navigation can read tab titles and URLs, including those of other open tabs. BrowserMCP does not build a persistent browsing history.</li>
+<li><strong>User activity:</strong> tools can inspect page network activity and perform or record clicks, key presses and form input. Starting a recording captures actions in memory until stopped or the page or worker is torn down. Stopping returns recorded actions to the client. Never record passwords or sensitive data.</li>
+<li><strong>Authentication information:</strong> pairing credentials protect the local connection. Optional Pro licensing uses a license key and a device-specific instance name or ID.</li>
 </ul>
-
-<h2>Data we access</h2>
-<p>
-To provide browser-control tools (click, type, screenshot, extract text,
-navigate, manage tabs, etc.) the extension needs to read and interact with the
-content of the web pages you explicitly target through an MCP tool call. This
-happens only when <em>you</em> invoke a tool — there is no background scraping
-or polling.
-</p>
-
-<h2>Data we store</h2>
-<p>
-The extension stores the following locally on your device via
-<code>chrome.storage.local</code>:
-</p>
+<h2>Storage and transmission</h2>
+<p>Automation requests and results travel between Chrome and your MCP client via the local relay (127.0.0.1, WebSocket 9274 and HTTP 9275 by default). BrowserMCP does not send browsing data to the extension publisher, Google Sync or LemonSqueezy. Websites receive the requests and submissions you or your agent make on them. BrowserMCP has no analytics, advertising or tracking.</p>
+<p>The extension uses local Chrome storage for settings, relay status, the pairing secret and optional license state. It uses session storage for human approval requests, including their site, reason and status. The relay keeps its pairing secret and separate session token locally in the user's .browsermcp directory by default.</p>
+<p>For optional Pro activation, validation and deactivation, the extension sends the license key and applicable instance name or ID over HTTPS to api.lemonsqueezy.com. The license key is also stored with chrome.storage.sync for recovery when Chrome Sync is enabled. Instance identifiers are not synced.</p>
+<h2>Controls and retention</h2>
+<p>Stop recording before entering sensitive information. Stop the extension in the popup to disconnect it. To remove local settings, deactivate Pro if applicable and uninstall the extension; stop the relay and remove its local credentials if no longer needed. Removing the extension does not delete data already returned to a client. Manage synced data through Chrome and contact the respective provider about data held by that provider.</p>
+<h2>Permissions</h2>
 <ul>
-  <li>Relay server status (on/off) and configured port number</li>
-  <li>Optional Pro license key (validated locally; never transmitted)</li>
-  <li>Temporary recording sessions for the <code>start_recording</code> /
-      <code>playback</code> tools</li>
-</ul>
-<p>
-No browsing history, no page content, no form input, and no credentials are
-written to persistent storage.
-</p>
-
-<h2>Data we transmit</h2>
-<p>
-The extension communicates only with the local relay server bound to
-<code>127.0.0.1</code> (default port 9275). All traffic stays on your machine.
-</p>
-<p>
-The Content Security Policy (<code>connect-src</code>) restricts outbound
-connections to <code>localhost</code> and <code>127.0.0.1</code> only — the
-extension cannot reach any external host.
-</p>
-
-<h2>Permissions explained</h2>
-<ul>
-  <li><code>activeTab</code> — only the tab you are currently interacting with is accessed, and only for the duration of a tool call.</li>
-  <li><code>tabs</code> — list, switch, create, and close tabs (no content from other tabs is read).</li>
-  <li><code>scripting</code> — inject JavaScript into a page to power click/type/extract tools, only on explicit tool calls.</li>
-  <li><code>storage</code> — save local preferences listed above.</li>
-  <li><code>debugger</code> — capture pixel-accurate screenshots via the Chrome DevTools Protocol.</li>
-  <li><code>offscreen</code> — host a persistent WebSocket to the local relay (MV3 service workers cannot hold WebSockets directly).</li>
-  <li><code>host_permissions: &lt;all_urls&gt;</code> — the extension is a general browser-control tool, so it must work on any page the user targets.</li>
+<li>activeTab and tabs support actions in the current tab and listing, opening, selecting and closing tabs.</li>
+<li>scripting and access to all supported sites let tools interact with pages selected at runtime, including pages selected by the connected agent. Recording listeners run when recording is started.</li>
+<li>storage keeps settings, connection state and optional license information as described above.</li>
+<li>debugger is used for full-page screenshots via the Chrome DevTools Protocol. The extension detaches after capture. Visible-tab screenshots can bring the Chrome window to the foreground.</li>
+<li>offscreen keeps the connection to the local relay available while the service worker sleeps.</li>
 </ul>
 
 <h2>Children's privacy</h2>

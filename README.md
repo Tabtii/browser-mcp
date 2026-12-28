@@ -1,71 +1,43 @@
-# BrowserMCP — AI Browser Control via MCP
+# BrowserMCP 0.5.1
 
-> Turn Chrome into an MCP server. Let AI agents control your browser. Zero setup. 35 tools. No npm. No dependencies.
+Use a trusted Model Context Protocol client to control Chrome through a paired Python relay. It can act in your signed-in tabs. Prefer a separate browser profile and review your client's data policies before connecting it.
 
-[![Chrome MV3](https://img.shields.io/badge/Chrome-MV3-4285F4)](https://developer.chrome.com/docs/extensions/mv3/intro/)
-[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-success)]()
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](https://opensource.org/licenses/MIT)
-[![Tools: 35](https://img.shields.io/badge/MCP_Tools-35-blue)]()
+## Setup
 
-## Why BrowserMCP?
+1. Install BrowserMCP from the [Chrome Web Store](https://chromewebstore.google.com/detail/fppnhdhmfjcdmgieahoajojhdkaeefdf). Get the **BrowserMCP-0.5.1-Relay.zip** asset from [this release](https://github.com/Tabtii/browser-mcp/releases/tag/v0.5.1) and extract it. For development, the release source also contains the extension. Do not start two extension copies or relays at once.
+2. In the extracted directory, using Python 3.12 and a dedicated environment (macOS/Linux):
 
-| | BrowserMCP | mcp-chrome (12k★) | Playwright MCP |
-|---|---|---|---|
-| **Setup** | 1 click + `python3 relay.py` | `npm install -g` + extension | `npm install playwright` + browser |
-| **Dependencies** | Python 3 (pre-installed) | Node.js + npm | Node.js + Playwright + browser binaries |
-| **User session** | ✅ Uses your logged-in tabs | ✅ Uses your logged-in tabs | ❌ Clean browser, no logins |
-| **Tools** | **35** (navigate, click, type, record, batch, forms, network, console, markdown, highlight, hover, drag-drop, dialogs, interactive elements, text-click...) | 20+ | ~10 |
-| **Size** | ~50KB extension + 13KB relay | ~500KB extension + npm package | 300MB+ |
-| **Recording/Playback** | ✅ Built-in | ❌ | ❌ |
-| **Batch Execute** | ✅ Built-in | ❌ | ❌ |
-| **Network Capture** | ✅ Built-in | ❌ | ❌ |
-| **Markdown Export** | ✅ Built-in | ❌ | ❌ |
-
-## Quick Start
-
-### 1. Install Extension
-
-1. Download this repo
-2. Open `chrome://extensions/`
-3. Enable **Developer mode** (top right)
-4. Click **Load unpacked** → select the `browser-mcp` folder
-
-### 2. Start Relay
-
-```bash
-python3 relay.py
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python relay.py
 ```
 
-No pip install. No npm. No dependencies. Just Python 3.
+Keep the relay running. If upgrading an existing installation, stop the old relay first. Its default credentials in `~/.browsermcp` can be reused. The Chrome update alone does not update the relay.
 
-### 3. Connect Your AI Agent
+3. Pair once per profile. Open the extension popup, right-click inside it and choose **Inspect**. Only in the extension popup's own console, not in a website, run the following command after replacing the placeholder with your local pairing secret:
 
-#### Cursor / Claude Desktop / any MCP client
+```js
+await chrome.runtime.sendMessage({type: "SET_PAIRING_SECRET", secret: "<contents of ~/.browsermcp/pairing-secret>"})
+```
 
-Add to your MCP config:
+Never share the secret, session token, or screenshots of them. Stop and start BrowserMCP from the popup after pairing. Check `http://127.0.0.1:9275/health` for `extensionConnected: true`.
+
+4. Configure your MCP client to launch the **stdio wrapper**, not another relay. Replace both paths with absolute paths on your computer.
 
 ```json
-{
-  "mcpServers": {
-    "browser-mcp": {
-      "command": "python3",
-      "args": ["path/to/relay.py"]
-    }
-  }
-}
+{"mcpServers":{"browser-mcp":{"command":"/path/to/.venv/bin/python","args":["/path/to/mcp-wrapper/browsermcp_server.py"]}}}
 ```
 
-#### Hermes Agent
+## Connection and privacy
 
-```bash
-hermes mcp add browser-mcp --command "python3 /path/to/relay.py"
-```
+The wrapper uses the session token to contact the local HTTP endpoint (9275). The extension connects to the local WebSocket (9274). Only one extension can pair at a time. After a disconnect, verify the outcome before repeating any action. `evaluate` is disabled and not advertised by default.
 
-### 4. Start the Extension
+Recordings can include typed input. Never record sensitive information. Browser actions and results go to your connected client, which may use external services. Optional Pro activation, validation and deactivation contact LemonSqueezy. Chrome Sync can restore the optional Pro key. See the [privacy policy](https://tabtii.github.io/browser-mcp/privacy.html).
 
-Click the BrowserMCP extension icon → **Start**
+## Tools
 
-## 35 MCP Tools
+Use `tools/list` for the tools available in your installation. Examples:
 
 ### Core Tools (Free)
 | Tool | Description |
@@ -80,7 +52,6 @@ Click the BrowserMCP extension icon → **Start**
 | `get_tabs` | List all open tabs |
 | `switch_tab` | Activate a specific tab |
 | `close_tab` | Close a tab |
-| `evaluate` | Run JavaScript in the page |
 | `get_page_info` | Get title, URL, viewport size |
 | `fill_form` | Fill multiple form fields at once |
 | `wait` | Wait N milliseconds |
@@ -114,31 +85,6 @@ Click the BrowserMCP extension icon → **Start**
 | `handle_dialog` | Accept/dismiss alert/confirm/prompt dialogs |
 | `get_markdown` | Export page content as structured Markdown |
 
-## Architecture
-
-```
-AI Agent (Claude / Cursor / Hermes)
-    ↕ stdio (JSON-RPC)
-relay.py (Python, zero deps)
-    ↕ WebSocket (ws://127.0.0.1:9274)
-Chrome Extension (offscreen document)
-    ↕ chrome.scripting API
-Browser Tab
-```
-
-## Privacy
-
-- **100% local** — All processing happens on your machine
-- **No telemetry** — No analytics, no tracking, no error reporting
-- **No cloud** — Relay only listens on `127.0.0.1`
-- **Your session** — Uses your logged-in browser tabs, not a clean browser
-
 ## License
 
-MIT — Open Source
-
-## Links
-
-- **GitHub:** https://github.com/Tabtii/browser-mcp
-- **MCP Protocol:** https://modelcontextprotocol.io
-- **Report Issues:** https://github.com/Tabtii/browser-mcp/issues
+MIT. [Report an issue](https://github.com/Tabtii/browser-mcp/issues).

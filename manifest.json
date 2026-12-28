@@ -1,7 +1,7 @@
 {
   "name": "BrowserMCP — AI Browser Control via MCP",
-  "version": "0.4.0",
-  "description": "Turn Chrome into an MCP server. AI agents control your browser: navigate, click, type, screenshot. Zero setup.",
+  "version": "0.5.1",
+  "description": "Control Chrome from an MCP client via a paired local Python relay. Navigate tabs, inspect pages and capture screenshots.",
   "manifest_version": 3,
   "permissions": [
     "activeTab",

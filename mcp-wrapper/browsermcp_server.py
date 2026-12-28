@@ -4,9 +4,16 @@ import json
 import sys
 import urllib.request
 import urllib.error
+import os
+from pathlib import Path
 from typing import Any
 
 RELAY_URL = "http://127.0.0.1:9275/mcp"
+TOKEN_FILE = Path(os.getenv("BROWSERMCP_TOKEN_FILE", Path.home() / ".browsermcp/session-token"))
+VERSION = "0.5.1"
+
+def session_token() -> str:
+    return os.getenv("BROWSERMCP_SESSION_TOKEN") or TOKEN_FILE.read_text().strip()
 
 
 def send_msg(msg: dict):
@@ -29,7 +36,7 @@ def call_relay(method: str, params: dict | None = None, msg_id=None) -> dict:
     if params is not None:
         payload["params"] = params
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(RELAY_URL, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(RELAY_URL, data=data, headers={"Content-Type": "application/json", "Authorization": f"Bearer {session_token()}"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=60.0) as resp:
             return json.loads(resp.read().decode())
@@ -46,7 +53,7 @@ def handle_initialize(msg_id):
         "result": {
             "protocolVersion": "2024-11-05",
             "capabilities": {"tools": {}, "logging": {}},
-            "serverInfo": {"name": "browsermcp-mcp-server", "version": "0.4.0"},
+            "serverInfo": {"name": "browsermcp-mcp-server", "version": VERSION},
         }
     }
 

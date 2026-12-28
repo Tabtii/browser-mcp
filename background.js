@@ -4,8 +4,15 @@
 // AI agents connect via WebSocket to localhost:9275
 // ═══════════════════════════════════════════════════════════
 
+import { detectPageState, semanticSnapshot, redact, HumanizerController, HumanizerError, documentIdentity, LicenseStore, OperationQueue, licenseDeactivationGuard, licenseMutationGuard, licenseActivationOutcome, licenseDeactivationOutcome, isAmbiguousLicenseHttpStatus } from "./lib/browsermcp.js";
+
 const MCP_PORT = 9275;
-const MCP_VERSION = "0.4.0";
+const MCP_VERSION = "0.5.1";
+const humanRequests = new Map();
+let humanizer = new HumanizerController();
+const humanizerReady = chrome.storage.local.get(["humanizerMode", "humanizerSeed", "humanizerTestMode", "stopOnCaptcha", "domainRatePerMinute"]).then(config => {
+  humanizer = new HumanizerController({ mode: config.humanizerMode || "balanced", seed: config.humanizerSeed || 1, testMode: Boolean(config.humanizerTestMode), stopOnCaptcha: config.stopOnCaptcha !== false, ratePerMinute: config.domainRatePerMinute || 30 });
+});
 let wsServer = null;
 let wsClients = new Set();
 let isRunning = false;
@@ -20,6 +27,7 @@ let connectedAgent = null;
 //   4. We also call /activate to bind this device instance (max 1 per key)
 //   5. Cache: we trust a known-good key for 7 days before revalidating
 // Docs: https://docs.lemonsqueezy.com/api/licenses
+const MUTATING_TOOLS = new Set(["navigate","click","type_text","scroll","fill_form","press_key","playback","auto_fill_form","click_by_id","type_by_id","click_text","drag_and_drop","handle_dialog"]);
 const PRO_TOOLS = new Set([
   "highlight", "wait_for_element", "get_interactive_elements",
   "click_by_id", "type_by_id", "click_text", "hover",
@@ -28,101 +36,127 @@ const PRO_TOOLS = new Set([
 
 const LEMONSQUEEZY_API = "https://api.lemonsqueezy.com/v1/licenses";
 const LICENSE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const INSTANCE_NAME = `browsermcp-${crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2)}`;
+const licenseStore = new LicenseStore({
+  local: chrome.storage.local,
+  sync: chrome.storage.sync,
+  createId: () => crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2),
+});
 
 let proLicenseKey = null;
 let proLicenseValid = false;
-let proLicenseMeta = null; // { email, customerName, expiresAt, ... }
-let proLicenseLastValidated = 0; // epoch ms
+let proLicenseLastValidated = 0;
+let proLicenseInstanceName = null;
+let proLicenseInstanceId = null;
+let proLicenseLegacyActivation = false;
+let proLicensePendingOperation = null;
 let licenseLoadPromise = null;
+const licenseOperations = new OperationQueue();
+
+function applyLicenseState(state) {
+  proLicenseKey = state.key || null;
+  proLicenseValid = Boolean(state.valid);
+  proLicenseLastValidated = state.validatedAt || 0;
+  proLicenseInstanceName = state.instanceName || null;
+  proLicenseInstanceId = state.instanceId || null;
+  proLicenseLegacyActivation = Boolean(state.legacyActivation);
+  proLicensePendingOperation = state.pendingOperation || null;
+}
 
 function initLicenseLoad() {
   if (licenseLoadPromise) return licenseLoadPromise;
-  licenseLoadPromise = new Promise((resolve) => {
-    chrome.storage.local.get(
-      ["proLicenseKey", "proLicenseValid", "proLicenseMeta", "proLicenseLastValidated"],
-      async (result) => {
-        if (!result.proLicenseKey) {
-          resolve();
-          return;
-        }
-        proLicenseKey = result.proLicenseKey;
-        proLicenseMeta = result.proLicenseMeta || null;
-        proLicenseLastValidated = result.proLicenseLastValidated || 0;
-        const stale = Date.now() - proLicenseLastValidated > LICENSE_CACHE_TTL_MS;
-        if (stale) {
-          // Revalidate with LemonSqueezy in the background
-          try {
-            const v = await validateLicenseOnline(proLicenseKey);
-            proLicenseValid = v;
-            proLicenseLastValidated = Date.now();
-            await chrome.storage.local.set({
-              proLicenseValid: v,
-              proLicenseLastValidated: proLicenseLastValidated,
-            });
-            console.log(`[BrowserMCP] License revalidated: ${v ? "Pro ✓" : "Invalid/expired"}`);
-          } catch (e) {
-            // Network error — fall back to cached validity
-            proLicenseValid = !!result.proLicenseValid;
-            console.warn(`[BrowserMCP] Revalidate failed (offline?), using cache: ${proLicenseValid}`);
-          }
-        } else {
-          proLicenseValid = !!result.proLicenseValid;
-          console.log(`[BrowserMCP] License loaded from cache: ${proLicenseValid ? "Pro ✓" : "Invalid"}`);
-        }
-        resolve();
-      }
-    );
-  });
+  licenseLoadPromise = (async () => {
+    const state = await licenseStore.load();
+    applyLicenseState(state);
+    if (!state.key || state.pendingOperation) {
+      if (state.pendingOperation) console.warn(`[BrowserMCP] Interrupted license ${state.pendingOperation.type} requires manual recovery.`);
+      return;
+    }
+    const stale = !state.valid || Date.now() - state.validatedAt > LICENSE_CACHE_TTL_MS;
+    if (!stale) {
+      console.log("[BrowserMCP] Pro license restored from local cache.");
+      return;
+    }
+    try {
+      const validation = await validateLicenseOnline(state.key, state.instanceId);
+      const updated = await licenseStore.saveValidation({
+        valid: validation.valid,
+        instanceId: validation.instanceId || state.instanceId,
+      });
+      applyLicenseState(updated);
+      console.log(`[BrowserMCP] Synced license revalidated: ${validation.valid ? "Pro ✓" : "Invalid/expired"}`);
+    } catch (error) {
+      // Keep an existing known-good local cache during transient outages. A
+      // sync-only restore has valid=false and therefore remains locked offline.
+      console.warn(`[BrowserMCP] License revalidation unavailable: ${error.message}`);
+    }
+  })();
   return licenseLoadPromise;
 }
 
-// Start loading immediately on startup.
 initLicenseLoad();
 
-async function validateLicenseOnline(key) {
-  // POST to LemonSqueezy — JSON body with license_key.
-  const res = await fetch(`${LEMONSQUEEZY_API}/validate`, {
-    method: "POST",
-    headers: { "Accept": "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({ license_key: key }),
-  });
-  const json = await res.json().catch(() => ({}));
-  console.log("[BrowserMCP] validate response:", JSON.stringify(json).slice(0, 300));
-  if (!res.ok) {
-    const msg = json.errors?.[0]?.detail || json.message || `LemonSqueezy HTTP ${res.status}`;
-    throw new Error(msg);
+class LicenseRequestError extends Error {
+  constructor(message, { ambiguous = false } = {}) {
+    super(message);
+    this.name = "LicenseRequestError";
+    this.ambiguous = ambiguous;
   }
-  // Accept both { valid: true } and nested license_key.status === "active".
-  const status = json.license_key?.status;
-  const keyValid = !!json.valid;
-  const statusOk = !status || status === "active" || status === "inactive" || status === "trial";
-  return keyValid && statusOk;
 }
 
-async function activateLicenseOnline(key) {
-  // Activates this device instance with LemonSqueezy
-  const res = await fetch(`${LEMONSQUEEZY_API}/activate`, {
-    method: "POST",
-    headers: { "Accept": "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({ license_key: key, instance_name: INSTANCE_NAME }),
-  });
-  if (!res.ok) {
-    throw new Error(`LemonSqueezy HTTP ${res.status}`);
+async function licenseRequest(path, payload) {
+  let res;
+  try {
+    res = await fetch(`${LEMONSQUEEZY_API}/${path}`, {
+      method: "POST",
+      headers: { "Accept": "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch (error) {
+    throw new LicenseRequestError(error.message || "Netzwerkfehler", { ambiguous: true });
   }
-  const json = await res.json();
-  return json; // { activated, valid, license_key, instance, meta }
+  let json;
+  try {
+    json = await res.json();
+  } catch (error) {
+    throw new LicenseRequestError("Ungültige Antwort vom Lizenzserver", {
+      ambiguous: res.ok || isAmbiguousLicenseHttpStatus(res.status),
+    });
+  }
+  if (!res.ok) {
+    const message = json.errors?.[0]?.detail || json.error || json.message || `LemonSqueezy HTTP ${res.status}`;
+    throw new LicenseRequestError(message, { ambiguous: isAmbiguousLicenseHttpStatus(res.status) });
+  }
+  return json;
 }
 
-async function deactivateLicenseOnline(key) {
-  // Deactivates this device instance
-  const body = new URLSearchParams({
+async function validateLicenseOnline(key, instanceId = null) {
+  const json = await licenseRequest("validate", {
     license_key: key,
-    instance_id: INSTANCE_NAME,
+    ...(instanceId ? { instance_id: instanceId } : {}),
   });
-  // We stored instance id, but for simplicity we pass instance_name and try deactivate all
-  // LemonSqueezy expects instance_id (UUID they returned). We need to track it.
-  // Fallback: skip server-side deactivation — old instance will be reaped by their limit.
+  const status = json.license_key?.status;
+  const statusOk = !status || ["active", "inactive", "trial"].includes(status);
+  return {
+    valid: Boolean(json.valid) && statusOk,
+    meta: json.meta || null,
+    instanceId: json.instance?.id || instanceId || null,
+  };
+}
+
+async function activateLicenseOnline(key, instanceName) {
+  return licenseRequest("activate", { license_key: key, instance_name: instanceName });
+}
+
+async function deactivateLicenseOnline(key, instanceId) {
+  if (!key || !instanceId) return;
+  const json = await licenseRequest("deactivate", { license_key: key, instance_id: instanceId });
+  const outcome = licenseDeactivationOutcome(json);
+  if (!outcome.ok) {
+    throw new LicenseRequestError(
+      json.error || (outcome.keepPending ? "Unvollständige Antwort des Lizenzservers" : "Aktivierung konnte nicht freigegeben werden."),
+      { ambiguous: outcome.keepPending },
+    );
+  }
 }
 
 async function isProEnabled() {
@@ -133,45 +167,134 @@ async function isProEnabled() {
 async function activateLicense(key) {
   key = (key || "").trim();
   if (!key) return { ok: false, error: "Bitte Lizenzschlüssel eingeben." };
-  // Quick shape check — LemonSqueezy keys are 32 chars in 4 groups of 8, hyphenated,
-  // but users may also receive UUID-style 36-char keys. Accept anything non-empty.
   if (key.length < 16) {
     return { ok: false, error: "Schlüssel sieht zu kurz aus. Format: 32-stelliger Code, Gruppen mit Bindestrichen." };
   }
   try {
-    const v = await validateLicenseOnline(key);
-    if (!v) {
-      return { ok: false, error: "Ungültiger oder widerrufener Lizenzschlüssel." };
-    }
-    // Activate this device instance
-    const act = await activateLicenseOnline(key);
-    proLicenseKey = key;
-    proLicenseValid = !!(act.activated || act.valid);
-    proLicenseMeta = act.meta || null;
-    proLicenseLastValidated = Date.now();
-    await chrome.storage.local.set({
-      proLicenseKey: key,
-      proLicenseValid: proLicenseValid,
-      proLicenseMeta: proLicenseMeta,
-      proLicenseLastValidated: proLicenseLastValidated,
+    await initLicenseLoad();
+    const mutationGuard = licenseMutationGuard({
+      pendingOperation: proLicensePendingOperation,
+      currentKey: proLicenseKey,
+      newKey: key,
+      currentValid: proLicenseValid,
+      currentInstanceId: proLicenseInstanceId,
+      legacyActivation: proLicenseLegacyActivation,
     });
-    return { ok: proLicenseValid, error: proLicenseValid ? null : "Aktivierung fehlgeschlagen." };
-  } catch (e) {
-    return { ok: false, error: `Validierung fehlgeschlagen: ${e.message}. Internetverbindung prüfen.` };
+    if (!mutationGuard.ok) {
+      const error = mutationGuard.code === "LICENSE_SWITCH_REQUIRES_DEACTIVATION"
+        ? "Die aktuelle Pro-Lizenz muss zuerst deaktiviert werden, bevor ein anderer Schlüssel aktiviert werden kann."
+        : "Eine frühere Lizenzoperation wurde möglicherweise unterbrochen. Bitte Aktivierungen im LemonSqueezy-Dashboard prüfen oder den Support kontaktieren; es wurde keine neue Aktivierung gestartet.";
+      return { ok: false, code: mutationGuard.code, error };
+    }
+
+    if (proLicenseKey === key && proLicenseInstanceId) {
+      const existing = await validateLicenseOnline(key, proLicenseInstanceId);
+      if (existing.valid) {
+        const restored = await licenseStore.saveActivation({ key, instanceId: existing.instanceId, valid: true });
+        applyLicenseState(restored);
+        return { ok: true, error: null, restored: true };
+      }
+    }
+
+    const validation = await validateLicenseOnline(key);
+    if (!validation.valid) return { ok: false, error: "Ungültiger oder widerrufener Lizenzschlüssel." };
+
+    await licenseStore.beginOperation({
+      type: "activate",
+      key,
+      operationId: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
+    });
+    applyLicenseState(licenseStore.state);
+    const activation = await activateLicenseOnline(key, proLicenseInstanceName);
+    const outcome = licenseActivationOutcome(activation, validation.instanceId);
+    if (!outcome.ok && !outcome.keepPending) {
+      await licenseStore.clearOperation();
+      applyLicenseState(licenseStore.state);
+      return { ok: false, code: outcome.code, error: activation.error || "Aktivierung fehlgeschlagen." };
+    }
+    if (!outcome.ok) {
+      return {
+        ok: false,
+        code: outcome.code,
+        error: "Der Lizenzserver bestätigte die Aktivierung ohne verwaltbare Instanz-ID. Es wird keine weitere Aktivierung versucht; bitte den Support kontaktieren.",
+      };
+    }
+    let saved;
+    try {
+      saved = await licenseStore.saveActivation({ key, instanceId: outcome.instanceId, valid: true });
+    } catch (error) {
+      error.ambiguous = true;
+      throw error;
+    }
+    applyLicenseState(saved);
+    return { ok: true, error: null };
+  } catch (error) {
+    if (proLicensePendingOperation && !error.ambiguous) {
+      await licenseStore.clearOperation();
+      applyLicenseState(licenseStore.state);
+    }
+    const recovery = error.ambiguous
+      ? " Der Ausgang ist unklar; aus Sicherheitsgründen sind weitere Lizenzoperationen bis zur Prüfung im LemonSqueezy-Dashboard gesperrt."
+      : "";
+    return { ok: false, error: `Validierung fehlgeschlagen: ${error.message}.${recovery}` };
   }
 }
 
 async function deactivateLicense() {
-  proLicenseKey = null;
-  proLicenseValid = false;
-  proLicenseMeta = null;
-  proLicenseLastValidated = 0;
-  await chrome.storage.local.remove([
-    "proLicenseKey",
-    "proLicenseValid",
-    "proLicenseMeta",
-    "proLicenseLastValidated",
-  ]);
+  await initLicenseLoad();
+  const mutationGuard = licenseMutationGuard({
+    pendingOperation: proLicensePendingOperation,
+    currentKey: proLicenseKey,
+    newKey: proLicenseKey,
+    currentValid: proLicenseValid,
+    currentInstanceId: proLicenseInstanceId,
+    legacyActivation: proLicenseLegacyActivation,
+  });
+  if (!mutationGuard.ok) {
+    return {
+      ok: false,
+      code: mutationGuard.code,
+      error: "Eine frühere Lizenzoperation wurde möglicherweise unterbrochen. Bitte Aktivierungen im LemonSqueezy-Dashboard prüfen oder den Support kontaktieren.",
+    };
+  }
+  const guard = licenseDeactivationGuard({
+    key: proLicenseKey,
+    instanceId: proLicenseInstanceId,
+    legacyActivation: proLicenseLegacyActivation,
+  });
+  if (!guard.ok) {
+    const legacyHint = guard.legacy
+      ? "Diese v0.4-Lizenz besitzt noch keine gespeicherte Aktivierungs-ID. Bitte den alten Slot einmal im LemonSqueezy-Dashboard freigeben oder den Support kontaktieren. Der lokale Pro-Zugang wurde nicht gelöscht."
+      : "Für diese Lizenz ist keine lokale Aktivierungs-ID vorhanden. Der lokale Pro-Zugang wurde nicht gelöscht.";
+    return { ok: false, error: legacyHint, code: "LICENSE_INSTANCE_ID_MISSING" };
+  }
+  try {
+    await licenseStore.beginOperation({
+      type: "deactivate",
+      key: proLicenseKey,
+      operationId: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
+    });
+    applyLicenseState(licenseStore.state);
+    await deactivateLicenseOnline(proLicenseKey, proLicenseInstanceId);
+    try {
+      await licenseStore.clear();
+    } catch (error) {
+      error.ambiguous = true;
+      throw error;
+    }
+    applyLicenseState({});
+    licenseLoadPromise = null;
+    return { ok: true };
+  } catch (error) {
+    if (proLicensePendingOperation && !error.ambiguous) {
+      await licenseStore.clearOperation();
+      applyLicenseState(licenseStore.state);
+    }
+    const recovery = error.ambiguous
+      ? " Der Ausgang ist unklar; weitere Lizenzoperationen bleiben bis zur Prüfung im LemonSqueezy-Dashboard gesperrt."
+      : "";
+    return { ok: false, error: `Deaktivierung fehlgeschlagen: ${error.message}.${recovery}` };
+  }
 }
 
 // License keys are now generated and managed by LemonSqueezy.
@@ -359,6 +482,32 @@ const MCP_TOOLS = [
     name: "get_markdown",
     description: "Convert the current page content to structured Markdown. Headings, lists, tables, links, and code blocks are preserved semantically.",
     inputSchema: { type: "object", properties: { selector: { type: "string", default: "body" }, max_length: { type: "number", default: 10000 } } }
+  },
+  {
+    name: "detect_page_state",
+    description: "Detect CAPTCHA/challenge providers and access, login, consent, or HTTP walls. Detection only; never bypasses challenges.",
+    inputSchema: { type: "object", properties: {} }
+  },
+  {
+    name: "semantic_snapshot",
+    description: "Token-efficient semantic snapshot with stable refs, redaction, and cursor pagination.",
+    inputSchema: { type: "object", properties: { maxChars: {type:"number",default:12000}, maxNodes:{type:"number",default:200}, cursor:{type:"string",default:"0"} } }
+  },
+  {
+    name: "human_status", description: "Get human-in-the-loop request status.",
+    inputSchema: {type:"object",properties:{requestId:{type:"string"}},required:["requestId"]}
+  },
+  {
+    name: "human_request", description: "Request explicit human handling of a challenge; returns no challenge tokens.",
+    inputSchema: {type:"object",properties:{reason:{type:"string"}}}
+  },
+  {
+    name: "human_wait", description: "Wait briefly for a human request to resume.",
+    inputSchema: {type:"object",properties:{requestId:{type:"string"},timeoutMs:{type:"number",default:1000}},required:["requestId"]}
+  },
+  {
+    name: "human_resume", description: "Resume a paused request after the human completed the page interaction.",
+    inputSchema: {type:"object",properties:{requestId:{type:"string"}},required:["requestId"]}
   }
 ];
 
@@ -393,9 +542,9 @@ async function handleMcpRequest(message) {
 
       case "tools/list": {
         const proEnabled = await isProEnabled();
-        const tools = proEnabled
+        const tools = (proEnabled
           ? MCP_TOOLS
-          : MCP_TOOLS.filter(t => !PRO_TOOLS.has(t.name));
+          : MCP_TOOLS.filter(t => !PRO_TOOLS.has(t.name))).filter(t => t.name !== "evaluate");
         result = { tools };
         break;
       }
@@ -414,9 +563,15 @@ async function handleMcpRequest(message) {
     return { jsonrpc: "2.0", id, result };
   } catch (error) {
     console.error(`[BrowserMCP] Error handling ${method}:`, error);
+    if (error instanceof HumanizerError) {
+      return { jsonrpc: "2.0", id, error: { code: -32010, message: error.message, data: { kind: error.code, retryable: error.retryable, retryAfterMs: error.retryAfterMs, details: redact(error.details) } } };
+    }
+    const rawMessage = error.message || "Internal error";
+    const match = /^([A-Z][A-Z0-9_]+):\s*(.*)$/.exec(rawMessage);
+    const code = match?.[1] || "INTERNAL_ERROR";
     return {
       jsonrpc: "2.0", id,
-      error: { code: -32603, message: error.message || "Internal error" }
+      error: { code: -32603, message: match?.[2] || rawMessage, data: { kind: code, retryable: ["TIMEOUT","RATE_LIMITED"].includes(code) } }
     };
   }
 }
@@ -431,11 +586,24 @@ async function executeTool(toolName, args) {
     }
   }
 
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab && !["get_tabs", "switch_tab", "close_tab"].includes(toolName)) {
+  const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = args.__tabId != null ? await chrome.tabs.get(args.__tabId) : activeTab;
+  if (toolName === "evaluate") {
+    const config = await chrome.storage.local.get(["evaluateEnabled"]);
+    if (!config.evaluateEnabled) throw new Error("EVALUATE_DISABLED: evaluate is disabled by default; enable it explicitly in extension storage");
+  }
+  if (!tab && !["get_tabs", "switch_tab", "close_tab", "human_status", "human_wait", "human_resume"].includes(toolName)) {
     throw new Error("No active tab found");
   }
 
+  let releaseMutation = null;
+  if (tab && MUTATING_TOOLS.has(toolName)) {
+    await humanizerReady;
+    const context = await getDocumentContext(tab);
+    releaseMutation = await humanizer.guard({ tool: toolName, tabId: tab.id, origin: context.origin, documentId: context.identity });
+  }
+
+  try {
   switch (toolName) {
     case "navigate": {
       await chrome.tabs.update(tab.id, { url: args.url });
@@ -450,6 +618,15 @@ async function executeTool(toolName, args) {
       // error instead of leaving the agent waiting.
       const timeoutMs = 3000;
       try {
+        if (args.fullPage) {
+          const target = { tabId: tab.id };
+          await chrome.debugger.attach(target, "1.3");
+          try {
+            await chrome.debugger.sendCommand(target, "Page.enable");
+            const shot = await chrome.debugger.sendCommand(target, "Page.captureScreenshot", {format:"png",captureBeyondViewport:true,fromSurface:true});
+            return {content:[{type:"text",text:"Full-page screenshot captured"},{type:"image",data:shot.data,mimeType:"image/png"}]};
+          } finally { await chrome.debugger.detach(target).catch(()=>{}); }
+        }
         await chrome.tabs.update(tab.id, { active: true });
         // Attempt to bring the Chrome window to the foreground (best-effort).
         if (chrome.windows?.update) {
@@ -482,7 +659,7 @@ async function executeTool(toolName, args) {
           function buildAccessibleTree(el, depth = 0) {
             if (!el || el.nodeType !== 1) return "";
             const tag = el.tagName.toLowerCase();
-            const text = (el.textContent || "").trim().substring(0, 80);
+            const text = el.children.length ? "" : (el.textContent || "").trim();
             const role = el.getAttribute("role") || "";
             const aria = el.getAttribute("aria-label") || "";
             const href = el.getAttribute("href") || "";
@@ -497,11 +674,13 @@ async function executeTool(toolName, args) {
             if (aria) line += ` "${aria}"`;
             if (href) line += ` href="${href.substring(0, 60)}"`;
             if (name) line += ` name="${name}"`;
-            if (text && text.length < 80 && el.children.length === 0) line += `>${text}</${tag}>`;
+            if (text && text.length < 80) line += `>${text}</${tag}>`;
             else line += `>`;
             let result = line + "\n";
-            for (const child of el.children) {
-              if (depth < 5) result += buildAccessibleTree(child, depth + 1);
+            if (depth < 5) {
+              for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
+                result += buildAccessibleTree(child, depth + 1);
+              }
             }
             return result;
           }
@@ -537,7 +716,6 @@ async function executeTool(toolName, args) {
           el.dispatchEvent(new PointerEvent("pointerup", opts));
           el.dispatchEvent(new MouseEvent("mouseup", opts));
           el.dispatchEvent(new MouseEvent("click", opts));
-          if (typeof el.click === "function") el.click();
           return `Clicked: ${sel}`;
         },
         args: [args.selector]
@@ -551,7 +729,7 @@ async function executeTool(toolName, args) {
     case "type_text": {
       const results = await chrome.scripting.executeScript({
         target: { tabId: tab.id, allFrames: true },
-        func: (sel, text) => {
+        func: async (sel, text, delays) => {
           function findElement(root) {
             return root.querySelector(sel);
           }
@@ -566,49 +744,22 @@ async function executeTool(toolName, args) {
           }
           if (!el) return `Element not found: ${sel}`;
           el.focus();
-          el.value = text;
-          el.dispatchEvent(new Event("input", { bubbles: true }));
+          const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")?.set;
+          let current = "";
+          for (let index = 0; index < text.length; index++) {
+            current += text[index];
+            if (setter) setter.call(el, current); else el.value = current;
+            el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text[index], inputType: "insertText" }));
+            if (delays[index] > 0) await new Promise(resolve => setTimeout(resolve, delays[index]));
+          }
           el.dispatchEvent(new Event("change", { bubbles: true }));
-          // Also dispatch a keyboard input event for React-controlled inputs.
-          el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
-          return `Typed "${text}" into ${sel}`;
+          return `Typed ${text.length} characters into ${sel}`;
         },
-        args: [args.selector, args.text]
+        args: [args.selector, args.text, Array.from(String(args.text), () => humanizer.nextDelay("typing"))]
       });
       if (recordingState.isRecording) {
         recordingState.actions.push({ type: "type", selector: args.selector, text: args.text, timestamp: Date.now() });
       }
-      return { content: [{ type: "text", text: results[0]?.result }] };
-    }
-
-    case "click_text": {
-      const results = await chrome.scripting.executeScript({
-        target: { tabId: tab.id, allFrames: true },
-        func: (targetText) => {
-          const normalize = (s) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
-          const needle = normalize(targetText);
-          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT, null, false);
-          let el;
-          while ((el = walker.nextNode())) {
-            if (el.children.length > 0) continue; // only leaf-ish elements
-            const text = normalize(el.textContent || "");
-            if (text === needle || text.includes(needle)) {
-              el.scrollIntoView({ behavior: "instant", block: "center" });
-              const rect = el.getBoundingClientRect();
-              const opts = { bubbles: true, cancelable: true, view: window, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
-              el.dispatchEvent(new PointerEvent("pointerdown", opts));
-              el.dispatchEvent(new MouseEvent("mousedown", opts));
-              el.dispatchEvent(new PointerEvent("pointerup", opts));
-              el.dispatchEvent(new MouseEvent("mouseup", opts));
-              el.dispatchEvent(new MouseEvent("click", opts));
-              if (typeof el.click === "function") el.click();
-              return `Clicked text: "${targetText}"`;
-            }
-          }
-          return `No element found with text: "${targetText}"`;
-        },
-        args: [args.text]
-      });
       return { content: [{ type: "text", text: results[0]?.result }] };
     }
 
@@ -626,14 +777,21 @@ async function executeTool(toolName, args) {
     }
 
     case "scroll": {
+      const amount = Math.max(0, Number(args.amount || 500));
+      const steps = Math.max(1, Math.ceil(amount / 200));
+      const delays = Array.from({ length: steps }, () => humanizer.nextDelay("scroll"));
       await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        func: (dir, amt) => {
-          window.scrollBy({ top: dir === "up" ? -amt : amt, behavior: "smooth" });
+        func: async (dir, total, stepDelays) => {
+          const delta = (dir === "up" ? -1 : 1) * total / stepDelays.length;
+          for (const delay of stepDelays) {
+            window.scrollBy({ top: delta, behavior: "smooth" });
+            if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+          }
         },
-        args: [args.direction || "down", args.amount || 500]
+        args: [args.direction || "down", amount, delays]
       });
-      return { content: [{ type: "text", text: `Scrolled ${args.direction || "down"} by ${args.amount || 500}px` }] };
+      return { content: [{ type: "text", text: `Scrolled ${args.direction || "down"} by ${amount}px in ${steps} steps` }] };
     }
 
     case "get_tabs": {
@@ -700,9 +858,10 @@ async function executeTool(toolName, args) {
     case "fill_form": {
       const results = await chrome.scripting.executeScript({
         target: { tabId: tab.id, allFrames: true },
-        func: (fields) => {
+        func: async (fields, typingDelays) => {
           const results = [];
-          for (const [sel, val] of Object.entries(fields)) {
+          for (const [sel, rawValue] of Object.entries(fields)) {
+            const val = String(rawValue);
             function findElement(root) {
               return root.querySelector(sel);
             }
@@ -717,15 +876,20 @@ async function executeTool(toolName, args) {
             }
             if (!el) { results.push(`${sel}: not found`); continue; }
             el.focus();
-            el.value = val;
-            el.dispatchEvent(new Event("input", { bubbles: true }));
+            const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")?.set;
+            let current = "";
+            for (const char of val) {
+              current += char;
+              if (setter) setter.call(el, current); else el.value = current;
+              el.dispatchEvent(new InputEvent("input", { bubbles: true, data: char, inputType: "insertText" }));
+              if (typingDelays[sel] > 0) await new Promise(resolve => setTimeout(resolve, typingDelays[sel]));
+            }
             el.dispatchEvent(new Event("change", { bubbles: true }));
-            el.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
             results.push(`${sel}: filled`);
           }
           return results.join("\n");
         },
-        args: [args.fields]
+        args: [args.fields, Object.fromEntries(Object.keys(args.fields || {}).map(selector => [selector, humanizer.nextDelay("typing")]))]
       });
       return { content: [{ type: "text", text: results[0]?.result }] };
     }
@@ -944,25 +1108,31 @@ async function executeTool(toolName, args) {
       const values = args.values || {};
       const results = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        func: (sel, vals) => {
+        func: async (sel, vals, delayMs) => {
           const form = document.querySelector(sel);
           if (!form) return `Form not found: ${sel}`;
           const fields = Array.from(form.querySelectorAll("input, select, textarea"));
           const filled = [];
           for (const el of fields) {
             const key = el.id || el.name || el.type;
-            const val = vals[key] || vals[el.name] || vals[el.id] || "";
+            const val = String(vals[key] || vals[el.name] || vals[el.id] || "");
             if (val) {
               el.focus();
-              el.value = val;
-              el.dispatchEvent(new Event("input", { bubbles: true }));
+              const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")?.set;
+              let current = "";
+              for (const char of val) {
+                current += char;
+                if (setter) setter.call(el, current); else el.value = current;
+                el.dispatchEvent(new InputEvent("input", { bubbles: true, data: char, inputType: "insertText" }));
+                if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+              }
               el.dispatchEvent(new Event("change", { bubbles: true }));
-              filled.push(`${key}="${val}"`);
+              filled.push(key);
             }
           }
           return `Filled ${filled.length} fields: ${filled.join(", ")}`;
         },
-        args: [selector, values]
+        args: [selector, values, humanizer.nextDelay("typing")]
       });
       return { content: [{ type: "text", text: results[0]?.result }] };
     }
@@ -976,14 +1146,14 @@ async function executeTool(toolName, args) {
 
     case "batch_execute": {
       const steps = args.steps || [];
-      const targetTabId = args.tabId || tab.id;
+      const targetTabId = args.tabId ?? tab.id;
       const results = [];
       for (const step of steps) {
         try {
-          const stepResult = await executeTool(step.tool, step.args || {});
+          const stepResult = await executeTool(step.tool, { ...(step.args || {}), __tabId: targetTabId });
           results.push({ tool: step.tool, success: true, result: stepResult });
         } catch (e) {
-          results.push({ tool: step.tool, success: false, error: e.message });
+          results.push({ tool: step.tool, success: false, error: e instanceof HumanizerError ? e.toJSON() : { code: "TOOL_ERROR", message: e.message, retryable: false } });
         }
       }
       return { content: [{ type: "text", text: JSON.stringify(results, null, 2) }] };
@@ -1356,10 +1526,73 @@ async function executeTool(toolName, args) {
       return { content: [{ type: "text", text: results[0]?.result || "Empty" }] };
     }
 
+    case "detect_page_state": {
+      const results = await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>({text:(document.body?.innerText||"").slice(0,50000),html:document.documentElement?.outerHTML.slice(0,100000)||"",status:performance.getEntriesByType("navigation")[0]?.responseStatus||null})});
+      const state = detectPageState(results[0]?.result || {});
+      const context = await getDocumentContext(tab);
+      if ([403,429,503].includes(Number(results[0]?.result?.status))) humanizer.recordResponse(context.origin, Number(results[0].result.status), args.retryAfter || null);
+      humanizer.setChallenge(tab.id, state);
+      if (state.blocked && state.confidence >= 0.8) await createHumanRequest(tab, state.recommendedAction, state);
+      return {content:[{type:"text",text:JSON.stringify(state)}],structuredContent:state};
+    }
+    case "semantic_snapshot": {
+      const results = await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>Array.from(document.querySelectorAll("a[href],button,input,select,textarea,[role],h1,h2,h3,p")).map((el,index)=>({key:el.id||el.getAttribute("name")||`${el.tagName}:${index}`,role:el.getAttribute("role")||el.tagName.toLowerCase(),name:(el.getAttribute("aria-label")||el.textContent||el.placeholder||"").trim().slice(0,160),href:el.href||undefined,value:/password|token|secret/i.test(`${el.type} ${el.name} ${el.id}`)?"[REDACTED]":(el.value||undefined),sensitive:/password|token|secret/i.test(`${el.type} ${el.name} ${el.id}`)}))});
+      const snapshot=semanticSnapshot(results[0]?.result||[],{maxChars:args.maxChars,maxNodes:args.maxNodes,cursor:args.cursor});
+      return {content:[{type:"text",text:JSON.stringify(snapshot)}],structuredContent:snapshot};
+    }
+    case "human_request": {const request=await createHumanRequest(tab,args.reason||"human verification required");humanizer.setChallenge(tab.id,{blocked:true,confidence:1,state:"human_gate",provider:null});return {content:[{type:"text",text:JSON.stringify(request)}],structuredContent:request};}
+    case "human_status": {const request=humanRequests.get(args.requestId)||{requestId:args.requestId,status:"unknown"};return {content:[{type:"text",text:JSON.stringify(request)}],structuredContent:request};}
+    case "human_wait": {await new Promise(r=>setTimeout(r,Math.min(args.timeoutMs||1000,5000)));const request=humanRequests.get(args.requestId)||{requestId:args.requestId,status:"unknown"};return {content:[{type:"text",text:JSON.stringify(request)}],structuredContent:request};}
+    case "human_resume": {
+      const request=humanRequests.get(args.requestId);if(!request)throw new Error("REQUEST_NOT_FOUND: unknown human request");
+      const requestTab=await chrome.tabs.get(request.tabId);const current=await getDocumentContext(requestTab);
+      if(current.origin!==request.origin||current.identity!==request.documentIdentity)throw new Error("DOCUMENT_MISMATCH: human request no longer matches tab origin/document");
+      request.status="resumed";request.resumedAt=Date.now();humanizer.clearChallenge(request.tabId);await persistHumanRequests();
+      return {content:[{type:"text",text:JSON.stringify(request)}],structuredContent:request};
+    }
+
     default:
       throw new Error(`Unknown tool: ${toolName}`);
   }
+  } finally {
+    if (releaseMutation) releaseMutation();
+  }
 }
+
+// ─── Document-bound human gate helpers ───
+async function getDocumentContext(tab) {
+  let origin = new URL(tab.url || "about:blank").origin;
+  let url = tab.url || "about:blank";
+  let browserDocumentId = "";
+  try {
+    const result = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => ({ origin: location.origin, url: location.href }) });
+    origin = result[0]?.result?.origin || origin;
+    url = result[0]?.result?.url || url;
+    browserDocumentId = result[0]?.documentId || "";
+  } catch (_) {}
+  return { tabId: tab.id, origin, url, browserDocumentId, identity: documentIdentity({ tabId: tab.id, origin, url, documentId: browserDocumentId }) };
+}
+async function persistHumanRequests() {
+  if (!chrome.storage.session) return;
+  await chrome.storage.session.set({ humanRequests: Array.from(humanRequests.values()) });
+}
+async function createHumanRequest(tab, reason, state = null) {
+  const context = await getDocumentContext(tab);
+  const existing = Array.from(humanRequests.values()).find(request => request.status === "waiting" && request.tabId === tab.id && request.documentIdentity === context.identity);
+  if (existing) return existing;
+  const request = { requestId: crypto.randomUUID(), tabId: tab.id, origin: context.origin, documentIdentity: context.identity, reason, state: state ? redact(state) : null, status: "waiting", createdAt: Date.now() };
+  humanRequests.set(request.requestId, request);
+  await persistHumanRequests();
+  return request;
+}
+chrome.storage.session?.get(["humanRequests"]).then(async ({ humanRequests: stored = [] }) => {
+  await humanizerReady;
+  for (const request of stored) {
+    if (!request?.requestId || request.status !== "waiting") continue;
+    humanRequests.set(request.requestId, request);
+    humanizer.setChallenge(request.tabId, request.state || { blocked: true, confidence: 1, state: "human_gate", provider: null });
+  }
+}).catch(() => {});
 
 // ─── Helper: Wait for tab load ───
 function waitForTabLoad(tabId) {
@@ -1396,35 +1629,27 @@ async function ensureOffscreenDocument() {
   }
 }
 
-async function startServer() {
-  try {
-    await ensureOffscreenDocument();
-    isRunning = true;
-    await chrome.storage.local.set({ mcpRunning: true, mcpPort: MCP_PORT });
+const serverOperations = new OperationQueue();
 
-    // Give the offscreen document a tiny moment to register its listener.
-    setTimeout(() => {
-      chrome.runtime.sendMessage({ type: "START_MCP_SERVER", port: MCP_PORT });
-    }, 100);
-  } catch (e) {
-    console.error("[BrowserMCP] Failed to start:", e);
-    chrome.runtime.sendMessage({ type: "START_ERROR", error: e.message || String(e) });
-  }
+async function startServer() {
+  await ensureOffscreenDocument();
+  const { pairingSecret } = await chrome.storage.local.get(["pairingSecret"]);
+  await chrome.runtime.sendMessage({ type: "START_MCP_SERVER", port: MCP_PORT, pairingSecret });
+  await chrome.storage.local.set({ mcpRunning: true, mcpPort: MCP_PORT });
+  isRunning = true;
 }
 
 async function stopServer() {
-  if (!isRunning) return;
-
-  chrome.runtime.sendMessage({ type: "STOP_MCP_SERVER" });
-
-  try {
-    const clients = await chrome.offscreen.hasDocument();
-    if (clients) await chrome.offscreen.closeDocument();
-  } catch (e) {}
-
+  // The worker can wake with isRunning=false while the offscreen socket is live.
+  if (await chrome.offscreen.hasDocument()) {
+    await chrome.runtime.sendMessage({ type: "STOP_MCP_SERVER" }).catch(() => {});
+    await chrome.offscreen.closeDocument();
+  }
   isRunning = false;
   connectedAgent = null;
-  chrome.storage.local.set({ mcpRunning: false, mcpPort: null, agentConnected: false });
+  wsClients.clear();
+  await chrome.action.setBadgeText({ text: "" });
+  await chrome.storage.local.set({ mcpRunning: false, mcpPort: null, agentConnected: false });
 }
 
 // ─── Message routing: offscreen ↔ background ───
@@ -1438,6 +1663,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ jsonrpc: "2.0", id: msg.data?.id, error: { code: -32603, message: err.message } });
     });
     return true; // async
+  }
+
+  if (msg.type === "GET_PAIRING_CONFIG") {
+    chrome.storage.local.get(["pairingSecret"]).then(({ pairingSecret }) => {
+      sendResponse({ pairingSecret: pairingSecret || null });
+    });
+    return true;
+  }
+
+  if (msg.type === "PAIRING_REQUIRED") {
+    chrome.storage.local.set({ agentConnected: false, pairingRequired: true });
+    chrome.action.setBadgeText({ text: "PAIR" });
+    chrome.action.setBadgeBackgroundColor({ color: "#C2410C" });
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === "SET_PAIRING_SECRET") {
+    const secret = String(msg.secret || "").trim();
+    if (secret.length < 32 || !/^[A-Za-z0-9_-]+$/.test(secret)) { sendResponse({ ok: false, error: "Pairing secret must be at least 32 URL-safe characters" }); return false; }
+    chrome.storage.local.set({ pairingSecret: secret, pairingRequired: false }).then(() => sendResponse({ ok: true }));
+    return true;
   }
 
   if (msg.type === "CLIENT_CONNECTED") {
@@ -1463,29 +1710,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "GET_STATUS") {
     Promise.all([
-      chrome.storage.local.get(["mcpRunning"]),
+      chrome.storage.local.get(["mcpRunning", "agentConnected"]),
       chrome.offscreen.hasDocument().catch(() => false)
     ]).then(([stored, hasOffscreen]) => {
       const running = Boolean(isRunning || stored.mcpRunning || hasOffscreen);
-      sendResponse({ running, port: MCP_PORT, clients: wsClients.size, hasOffscreen });
+      sendResponse({ running, port: MCP_PORT, clients: hasOffscreen && (wsClients.size || stored.agentConnected) ? 1 : 0, hasOffscreen });
     });
     return true;
   }
 
-  if (msg.type === "START_SERVER") {
-    startServer().then(() => sendResponse({ ok: true })).catch(e => sendResponse({ ok: false, error: e.message }));
-    return true;
-  }
-
-  if (msg.type === "STOP_SERVER") {
-    stopServer().then(() => sendResponse({ ok: true }));
+  if (msg.type === "START_SERVER" || msg.type === "STOP_SERVER") {
+    serverOperations.run(msg.type === "START_SERVER" ? startServer : stopServer)
+      .then(() => sendResponse({ ok: true }), e => sendResponse({ ok: false, error: e.message }));
     return true;
   }
 
   // ─── Pro License Messages ───
   if (msg.type === "GET_LICENSE_STATUS") {
-    sendResponse({ valid: proLicenseValid, key: proLicenseKey });
-    return false;
+    initLicenseLoad().then(() => sendResponse({ valid: proLicenseValid }));
+    return true;
   }
 
   if (msg.type === "RECORDING_ACTION") {
@@ -1497,16 +1740,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "ACTIVATE_LICENSE") {
-    activateLicense(msg.key).then(result => {
-      sendResponse({ ok: !!result.ok, error: result.error || null, key: msg.key });
+    licenseOperations.run(() => activateLicense(msg.key)).then(result => {
+      sendResponse({ ok: !!result.ok, error: result.error || null });
     });
     return true;
   }
 
   if (msg.type === "DEACTIVATE_LICENSE") {
-    deactivateLicense().then(() => {
-      sendResponse({ ok: true });
-    });
+    licenseOperations.run(() => deactivateLicense()).then(result => sendResponse(result));
     return true;
   }
 });
@@ -1522,10 +1763,10 @@ chrome.runtime.onInstalled.addListener((details) => {
 // Restore running state when Chrome wakes/restarts the MV3 service worker.
 // Without this, closing the popup can let Chrome suspend the worker and lose
 // the in-memory `isRunning` flag, causing offscreen reconnect logic to stop.
-chrome.runtime.onStartup.addListener(async () => {
+chrome.runtime.onStartup.addListener(() => serverOperations.run(async () => {
   const stored = await chrome.storage.local.get(["mcpRunning"]);
   if (stored.mcpRunning) await startServer();
-});
+}));
 
 chrome.runtime.onSuspend.addListener(() => {
   // Do not stop the offscreen document here. It owns the persistent WebSocket.
